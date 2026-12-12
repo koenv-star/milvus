@@ -16,17 +16,22 @@ import io.milvus.v2.service.vector.request.SearchReq;
 import io.milvus.v2.service.vector.request.data.FloatVec;
 import io.milvus.v2.service.vector.response.SearchResp;
 
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
 
 public class MilvusApplicationDocker {
 
     private static final String COLLECTION = "bench_consistency";
     private static final float[] SAMPLE_VEC = new float[]{0.1f, 0.2f, 0.3f, 0.4f};
     private static final Gson GSON = new Gson();
+    private static final String CSV_HEADER = "level,iteration,insert_ms,search_ms,stale";
+    private static final int WARM_UP_CYCLES = 10;
 
-    static void main(String[] args) throws InterruptedException {
+    static void main(String[] args) throws InterruptedException, IOException {
         ConnectConfig cfg = ConnectConfig.builder()
                 .uri("http://localhost:19530")
                 .token("root:Milvus")
@@ -46,11 +51,14 @@ public class MilvusApplicationDocker {
         System.out.printf("%-12s | %-10s | %-10s | %-10s%n", "Level", "p50 (ms)", "p99 (ms)", "Stale (%)");
         System.out.println("---------------------------------------------------");
 
+        List<String> csvRows = new ArrayList<>();
+        csvRows.add(CSV_HEADER);
+
         for (ConsistencyLevel level : levels) {
             resetCollection(writerClient, readerClient);
 
             // warm-up
-            for (int w = 1; w <= 10; w++) {
+            for (int w = 1; w <= WARM_UP_CYCLES; w++) {
                 insertRow(writerClient, w);
                 searchById(readerClient, w, level);
             }
@@ -61,15 +69,20 @@ public class MilvusApplicationDocker {
             // schrijf en zoek direct
             for (int i = 0; i < iterations; i++) {
                 long id = 100 + i;
-                insertRow(writerClient, id);
 
+                long tIns = System.nanoTime();
+                insertRow(writerClient, id);
                 long t0 = System.nanoTime();
                 boolean found = searchById(readerClient, id, level);
-                latencies[i] = (System.nanoTime() - t0) / 1_000_000.0;
 
-                if (!found) {
-                    staleReads++;
-                }
+                double insertMs = deltaInMs(tIns, t0);
+                latencies[i] = deltaInMs(t0, System.nanoTime());
+
+                boolean isStale = !found;
+
+                if (isStale) staleReads++;
+
+                csvRows.add(String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%d", level, i, insertMs, latencies[i], isStale ? 1 : 0));
             }
 
             Arrays.sort(latencies);
@@ -81,6 +94,8 @@ public class MilvusApplicationDocker {
                     latencies[(int) (iterations * 0.99)],
                     stalePct);
         }
+
+        writeToCsv(csvRows);
 
         writerClient.close();
         readerClient.close();
@@ -130,4 +145,18 @@ public class MilvusApplicationDocker {
                 .build());
         return !resp.getSearchResults().isEmpty() && !resp.getSearchResults().getFirst().isEmpty();
     }
+
+    private static double deltaInMs(long t1, long t2) {
+        return (t2 - t1) / 1000000.0;
+    }
+
+    private static void writeToCsv(List<String> cvsRows) throws IOException {
+        Path dir = Path.of("results");
+        Files.createDirectories(dir);
+        String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+        Path csv = dir.resolve("standalone-" + ts + ".csv");
+        Files.write(csv, cvsRows);
+        System.out.println("csv data: " + csv.toAbsolutePath());
+    }
+
 }
