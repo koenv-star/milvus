@@ -1,2 +1,5 @@
+common:
+  gracefulTime: 0
+
 proxy:
-  gracefulTime: 10
+  timeTickInterval: 200

@@ -15,6 +15,7 @@ import io.milvus.v2.service.vector.request.InsertReq;
 import io.milvus.v2.service.vector.request.SearchReq;
 import io.milvus.v2.service.vector.request.data.FloatVec;
 import io.milvus.v2.service.vector.response.SearchResp;
+import org.apache.commons.math3.stat.descriptive.DescriptiveStatistics;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,8 +31,10 @@ public class MilvusBenchmarkApplication {
     private static final String COLLECTION = "bench_consistency";
     private static final float[] SAMPLE_VEC = new float[]{0.1f, 0.2f, 0.3f, 0.4f};
     private static final Gson GSON = new Gson();
-    private static final String CSV_HEADER = "level,iteration,insert_ms,search_ms,stale";
+    private static final String CSV_DATA_HEADER = "level,iteration,insert_ms,search_ms,stale";
+    private static final String CSV_SUMMARY_HEADER = "level,n,p50_ms,p99_ms,mean_ms,ci95_ms,stale_pct,insert_p50_ms";
     private static final int WARM_UP_CYCLES = 10;
+    private static final int ITERATIONS = 150;
     private static Properties props;
 
     static {
@@ -78,7 +81,9 @@ public class MilvusBenchmarkApplication {
         System.out.println("---------------------------------------------------");
 
         List<String> csvRows = new ArrayList<>();
-        csvRows.add(CSV_HEADER);
+        csvRows.add(CSV_DATA_HEADER);
+        List<String> summaryRows = new ArrayList<>();
+        summaryRows.add(CSV_SUMMARY_HEADER);
 
         for (ConsistencyLevel level : levels) {
             resetCollection(writerClient, readerClient);
@@ -90,6 +95,7 @@ public class MilvusBenchmarkApplication {
             }
 
             double[] latencies = new double[iterations];
+            double[] insertTimes = new double[ITERATIONS];
             int staleReads = 0;
 
             // schrijf en zoek direct
@@ -103,6 +109,7 @@ public class MilvusBenchmarkApplication {
 
                 double insertMs = deltaInMs(tIns, t0);
                 latencies[i] = deltaInMs(t0, System.nanoTime());
+                insertTimes[i] = insertMs;
 
                 boolean isStale = !found;
 
@@ -112,16 +119,20 @@ public class MilvusBenchmarkApplication {
             }
 
             Arrays.sort(latencies);
+            Arrays.sort(insertTimes);
             double stalePct = (staleReads * 100.0) / iterations;
+            DescriptiveStatistics stats = new DescriptiveStatistics(latencies);
+            double mean = stats.getMean();
+            double ci95 = 1.96 * stats.getStandardDeviation() / Math.sqrt(latencies.length);
+            double p99 = latencies[(int) (iterations * 0.99)];
+            double p50 = latencies[iterations / 2];
 
-            System.out.printf("%-12s | %10.2f | %10.2f | %9.1f%%%n",
-                    level,
-                    latencies[iterations / 2],
-                    latencies[(int) (iterations * 0.99)],
-                    stalePct);
+            System.out.printf("%-12s | %10.2f | %10.2f | %9.1f%%%n", level, p50, p99, stalePct);
+            summaryRows.add(String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%.3f,%.3f,%.1f,%.3f",
+                    level, ITERATIONS, p50, p99, mean, ci95, stalePct, insertTimes[ITERATIONS / 2]));
         }
 
-        writeToCsv(csvRows, milvus);
+        writeResults(csvRows, summaryRows, milvus);
 
         writerClient.close();
         readerClient.close();
@@ -176,12 +187,15 @@ public class MilvusBenchmarkApplication {
         return (t2 - t1) / 1000000.0;
     }
 
-    private static void writeToCsv(List<String> cvsRows, Platform platform) throws IOException {
+    private static void writeResults(List<String> cvsRows, List<String> cvsSumRows, Platform platform) throws IOException {
         Path dir = Path.of("results");
         Files.createDirectories(dir);
-        Path csv = dir.resolve("%s-%s.csv".formatted(platform, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))));
-        Files.write(csv, cvsRows);
-        System.out.println("csv data: " + csv.toAbsolutePath());
+        String date = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+        Path csvData = dir.resolve("%s-%s-data.csv".formatted(platform, date));
+        Path summaryCsv = dir.resolve("%s-%s-summary.csv".formatted(platform, date));
+        Files.write(csvData, cvsRows);
+        Files.write(summaryCsv, cvsSumRows);
+        System.out.println("csv data: " + csvData.toAbsolutePath());
     }
 
     private static void loadProperties() {
@@ -195,5 +209,4 @@ public class MilvusBenchmarkApplication {
             throw new UncheckedIOException(e);
         }
     }
-
 }
