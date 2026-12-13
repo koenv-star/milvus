@@ -1,2 +1,7 @@
-proxy:
-  gracefulTime: 10
+## lag for consitency level BOUNDED. The default is 5s
+#common:
+#  gracefulTime: 0
+
+## time-tick interval. The default is 200
+#proxy:
+#  timeTickInterval: 200

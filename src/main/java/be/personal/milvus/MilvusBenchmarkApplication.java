@@ -15,31 +15,52 @@ import io.milvus.v2.service.vector.request.InsertReq;
 import io.milvus.v2.service.vector.request.SearchReq;
 import io.milvus.v2.service.vector.request.data.FloatVec;
 import io.milvus.v2.service.vector.response.SearchResp;
+import org.apache.commons.math3.stat.descriptive.DescriptiveStatistics;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
-import java.util.Properties;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
 
-public class MilvusApplicationCloud {
+public class MilvusBenchmarkApplication {
 
     private static final String COLLECTION = "bench_consistency";
     private static final float[] SAMPLE_VEC = new float[]{0.1f, 0.2f, 0.3f, 0.4f};
     private static final Gson GSON = new Gson();
-
+    private static final String CSV_DATA_HEADER = "level,iteration,insert_ms,search_ms,stale";
+    private static final String CSV_SUMMARY_HEADER = "level,n,p50_ms,p99_ms,mean_ms,ci95_ms,stale_pct,insert_p50_ms";
+    private static final int WARM_UP_CYCLES = 10;
+    private static final int ITERATIONS = 150;
     private static Properties props;
 
     static {
         loadProperties();
     }
 
+    static void main(String[] args) throws InterruptedException, IOException {
+        Platform milvus = args.length > 0 ? Platform.ZILLIZ_CLOUD : Platform.DOCKER;
 
-    static void main(String[] args) throws InterruptedException {
-        String uri = props.getProperty("zilliz.uri");
-        String token = props.getProperty("zilliz.token");
+        String uri;
+        String token;
+
+        switch (milvus) {
+            case DOCKER -> {
+                uri = "http://localhost:19530";
+                token = "root:Milvus";
+
+            }
+            case ZILLIZ_CLOUD -> {
+                uri = props.getProperty("zilliz.uri");
+                token = props.getProperty("zilliz.token");
+
+            }
+            default -> throw new IllegalStateException("Unexpected value: " + milvus);
+        }
+
         ConnectConfig cfg = ConnectConfig.builder()
                 .uri(uri)
                 .token(token)
@@ -59,41 +80,59 @@ public class MilvusApplicationCloud {
         System.out.printf("%-12s | %-10s | %-10s | %-10s%n", "Level", "p50 (ms)", "p99 (ms)", "Stale (%)");
         System.out.println("---------------------------------------------------");
 
+        List<String> csvRows = new ArrayList<>();
+        csvRows.add(CSV_DATA_HEADER);
+        List<String> summaryRows = new ArrayList<>();
+        summaryRows.add(CSV_SUMMARY_HEADER);
+
         for (ConsistencyLevel level : levels) {
             resetCollection(writerClient, readerClient);
 
             // warm-up
-            for (int w = 1; w <= 10; w++) {
+            for (int w = 1; w <= WARM_UP_CYCLES; w++) {
                 insertRow(writerClient, w);
                 searchById(readerClient, w, level);
             }
 
             double[] latencies = new double[iterations];
+            double[] insertTimes = new double[ITERATIONS];
             int staleReads = 0;
 
             // schrijf en zoek direct
             for (int i = 0; i < iterations; i++) {
                 long id = 100 + i;
-                insertRow(writerClient, id);
 
+                long tIns = System.nanoTime();
+                insertRow(writerClient, id);
                 long t0 = System.nanoTime();
                 boolean found = searchById(readerClient, id, level);
-                latencies[i] = (System.nanoTime() - t0) / 1_000_000.0;
 
-                if (!found) {
-                    staleReads++;
-                }
+                double insertMs = deltaInMs(tIns, t0);
+                latencies[i] = deltaInMs(t0, System.nanoTime());
+                insertTimes[i] = insertMs;
+
+                boolean isStale = !found;
+
+                if (isStale) staleReads++;
+
+                csvRows.add(String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%d", level, i, insertMs, latencies[i], isStale ? 1 : 0));
             }
 
             Arrays.sort(latencies);
+            Arrays.sort(insertTimes);
             double stalePct = (staleReads * 100.0) / iterations;
+            DescriptiveStatistics stats = new DescriptiveStatistics(latencies);
+            double mean = stats.getMean();
+            double ci95 = 1.96 * stats.getStandardDeviation() / Math.sqrt(latencies.length);
+            double p99 = latencies[(int) (iterations * 0.99)];
+            double p50 = latencies[iterations / 2];
 
-            System.out.printf("%-12s | %10.2f | %10.2f | %9.1f%%%n",
-                    level,
-                    latencies[iterations / 2],
-                    latencies[(int) (iterations * 0.99)],
-                    stalePct);
+            System.out.printf("%-12s | %10.2f | %10.2f | %9.1f%%%n", level, p50, p99, stalePct);
+            summaryRows.add(String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%.3f,%.3f,%.1f,%.3f",
+                    level, ITERATIONS, p50, p99, mean, ci95, stalePct, insertTimes[ITERATIONS / 2]));
         }
+
+        writeResults(csvRows, summaryRows, milvus);
 
         writerClient.close();
         readerClient.close();
@@ -144,9 +183,24 @@ public class MilvusApplicationCloud {
         return !resp.getSearchResults().isEmpty() && !resp.getSearchResults().getFirst().isEmpty();
     }
 
+    private static double deltaInMs(long t1, long t2) {
+        return (t2 - t1) / 1000000.0;
+    }
+
+    private static void writeResults(List<String> cvsRows, List<String> cvsSumRows, Platform platform) throws IOException {
+        Path dir = Path.of("results");
+        Files.createDirectories(dir);
+        String date = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+        Path csvData = dir.resolve("%s-%s-data.csv".formatted(platform, date));
+        Path summaryCsv = dir.resolve("%s-%s-summary.csv".formatted(platform, date));
+        Files.write(csvData, cvsRows);
+        Files.write(summaryCsv, cvsSumRows);
+        System.out.println("csv data: " + csvData.toAbsolutePath());
+    }
+
     private static void loadProperties() {
         props = new Properties();
-        try (InputStream in = MilvusApplicationCloud.class.getResourceAsStream("/config.properties")) {
+        try (InputStream in = MilvusBenchmarkApplication.class.getResourceAsStream("/config.properties")) {
             if (in == null) {
                 throw new IllegalStateException("config.properties not found on classpath (src/main/resources)");
             }

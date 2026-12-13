@@ -26,7 +26,7 @@ Check that Milvus is healthy (can take ~90 s):
 Run the benchmark:
 
 ```bash
-./mvnw compile exec:java -Dexec.mainClass=be.personal.milvus.MilvusApplicationDocker
+./mvnw compile exec:java -Dexec.mainClass=be.personal.milvus.MilvusBenchmarkApplication
 ```
 
 Stop Milvus:
@@ -49,6 +49,6 @@ zilliz.token=YOUR_TOKEN
 Run:
 
 ```bash
-./mvnw compile exec:java -Dexec.mainClass=be.personal.milvus.MilvusApplicationCloud
+./mvnw compile exec:java -Dexec.mainClass=be.personal.milvus.MilvusBenchmarkApplication -Dexec.args="zilliz_cloud"
 ```
 
